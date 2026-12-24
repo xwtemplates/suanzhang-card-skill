@@ -11,6 +11,7 @@
 import argparse
 import ast
 import json
+import math
 import os
 import sys
 from datetime import datetime
@@ -30,6 +31,50 @@ STYLES = {
 REQUIRED = ["title", "rows", "formula", "negative_example",
             "source", "checked_date", "expiry", "ai_label"]
 PROMISE_WORDS = ["保证", "必赚", "稳赚", "最低价", "全网最低", "清零", "包过", "零风险"]
+# ai_label 写成这些等于没标识（字符串 "false" 是真值，曾误判 PASS）
+FALSE_LABELS = {"false", "true", "0", "none", "null", "无", "没有", "否", "n/a", "na"}
+
+
+def is_text(v):
+    return isinstance(v, str) and bool(v.strip())
+
+
+def is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def promise_hits(text):
+    """承诺词命中；紧跟否定（不保证/无保证/没有保证）是免责不算，
+    但「不得不保证」是肯定语气，仍算命中。"""
+    hits = []
+    for w in PROMISE_WORDS:
+        i = text.find(w)
+        while i != -1:
+            before = text[:i]
+            negated = before.endswith(("不", "无", "未", "没有", "并非")) and \
+                not before.endswith(("不得不", "无不", "非不"))
+            if not negated:
+                hits.append(w)
+                break
+            i = text.find(w, i + len(w))
+    return hits
+
+
+def load_data(path):
+    """读 JSON 数据文件：容忍 BOM，非 UTF-8/坏 JSON/非对象给中文错误不抛堆栈。"""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as e:
+        raise CardError(f"数据文件读取失败：{e}")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except UnicodeDecodeError:
+        raise CardError("数据文件不是 UTF-8 编码，请另存为 UTF-8 后重试")
+    except json.JSONDecodeError as e:
+        raise CardError(f"数据文件不是合法 JSON：{e}")
+    if not isinstance(data, dict):
+        raise CardError(f"数据须为 JSON 对象（{{...}}），收到：{type(data).__name__}")
+    return data
 
 
 class CardError(Exception):
@@ -83,12 +128,17 @@ def font(weight, size):
 
 # ---------- 安全计算：calc 表达式只许四则运算与 vars 变量 ----------
 def safe_eval(expr, variables):
-    tree = ast.parse(expr, mode="eval")
+    if not is_text(expr):
+        raise CardError(f"calc 表达式须是非空文本，收到：{expr!r}")
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as e:
+        raise CardError(f"calc 表达式语法错：{expr!r}（{e.msg}）")
 
     def ev(node):
         if isinstance(node, ast.Expression):
             return ev(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        if isinstance(node, ast.Constant) and is_number(node.value):
             return node.value
         if isinstance(node, ast.Name):
             if node.id in variables:
@@ -100,6 +150,8 @@ def safe_eval(expr, variables):
         if isinstance(node, ast.BinOp) and isinstance(
                 node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
             a, b = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Div) and b == 0:
+                raise CardError(f"calc 表达式除数为 0：{expr!r}")
             return {ast.Add: a + b, ast.Sub: a - b,
                     ast.Mult: a * b, ast.Div: a / b}[type(node.op)]
         raise CardError(f"calc 表达式不允许的语法：{ast.dump(node)}")
@@ -109,10 +161,21 @@ def safe_eval(expr, variables):
 
 def build_context(data):
     """vars + calc 计算结果 = 占位符上下文；verify 与计算值比对（容差0.01）。"""
-    ctx = dict(data.get("vars", {}))
+    for key in ("vars", "calc", "verify"):
+        if key in data and not isinstance(data[key], dict):
+            raise CardError(f"{key} 须为 JSON 对象，收到：{data[key]!r}")
+    ctx = {}
+    for name, v in data.get("vars", {}).items():
+        if not is_number(v):
+            raise CardError(f"vars.{name} 须为有限数字，收到：{v!r}")
+        ctx[name] = v
     for name, expr in data.get("calc", {}).items():
-        ctx[name] = safe_eval(str(expr), ctx)
+        ctx[name] = safe_eval(expr, ctx)
+        if not is_number(ctx[name]):
+            raise CardError(f"calc.{name} 计算结果不是有限数字：{ctx[name]!r}")
     for name, expected in data.get("verify", {}).items():
+        if not is_number(expected):
+            raise CardError(f"verify.{name} 须为有限数字，收到：{expected!r}")
         if name not in ctx:
             raise CardError(f"verify 里的 {name} 没有对应的 vars/calc 值")
         if abs(ctx[name] - expected) > 0.01:
@@ -123,7 +186,9 @@ def build_context(data):
 
 
 def fill(text, ctx):
-    if not isinstance(text, str) or "{" not in text:
+    if not isinstance(text, str):
+        raise CardError(f"卡面文字须为文本，收到：{text!r}")
+    if "{" not in text:
         return text
     try:
         return text.format(**ctx)
@@ -133,19 +198,32 @@ def fill(text, ctx):
 
 # ---------- 数据校验 ----------
 def validate(data):
-    missing = [k for k in REQUIRED if not data.get(k)]
-    if missing:
-        raise CardError(f"缺少必填字段：{missing}（来源/核查日期/失效/负例/AI标识缺一不可）")
+    if not isinstance(data, dict):
+        raise CardError(f"数据须为 JSON 对象，收到：{type(data).__name__}")
+    text_required = ["title", "formula", "negative_example",
+                     "source", "checked_date", "expiry", "ai_label"]
+    bad = [k for k in text_required if not is_text(data.get(k))]
+    if bad:
+        raise CardError(f"必填文本字段缺失或不是非空文本：{bad}"
+                        "（来源/核查日期/失效/负例/AI标识缺一不可，数字/true/空格不算）")
+    if data["ai_label"].strip().lower() in FALSE_LABELS:
+        raise CardError(f"ai_label={data['ai_label']!r} 等于没有 AI 标识，请写明如「AI辅助生成」")
+    for k in ("subtitle", "kicker", "formula_subst"):
+        if k in data and data[k] is not None and not isinstance(data[k], str):
+            raise CardError(f"{k} 须为文本，收到：{data[k]!r}")
+    if "example" in data and not isinstance(data["example"], bool):
+        raise CardError(f"example 须为 true/false，收到：{data['example']!r}")
     try:
-        datetime.strptime(data["checked_date"], "%Y-%m-%d")
+        datetime.strptime(data["checked_date"].strip(), "%Y-%m-%d")
     except ValueError:
         raise CardError(f"checked_date 格式须为 YYYY-MM-DD，收到：{data['checked_date']!r}")
-    rows = data["rows"]
-    if not (1 <= len(rows) <= 4) or any(
-            not r.get("label") or not r.get("value") for r in rows):
-        raise CardError("rows 须为 1–4 行，每行含 label 与 value")
+    rows = data.get("rows")
+    if not isinstance(rows, list) or not (1 <= len(rows) <= 4) or any(
+            not isinstance(r, dict) or not is_text(r.get("label"))
+            or not is_text(r.get("value")) for r in rows):
+        raise CardError("rows 须为 1–4 行列表，每行含非空文本 label 与 value")
     all_text = json.dumps(data, ensure_ascii=False)
-    hit = [w for w in PROMISE_WORDS if w in all_text]
+    hit = promise_hits(all_text)
     if hit:
         raise CardError(f"含承诺词 {hit}，违反合规红线，拒绝出图")
 
@@ -287,7 +365,11 @@ def main(argv=None):
     if not data_path.is_file():
         print(f"错误：数据文件不存在：{data_path}", file=sys.stderr)
         return 2
-    data = json.loads(data_path.read_text(encoding="utf-8"))
+    try:
+        data = load_data(data_path)
+    except CardError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 2
     out = Path(args.out) if args.out else data_path.with_suffix(".png")
     planned = [out]
     if args.pptx: planned.append(out.with_suffix(".pptx"))
@@ -298,18 +380,18 @@ def main(argv=None):
         return 2
     try:
         caption = make_card(data, out, size=args.size, style=args.style)
-    except CardError as e:
+        print(f"ok {out} {SIZES[args.size][0]}x{SIZES[args.size][1]} style={args.style}")
+        if args.pptx:
+            from make_pptx import make_pptx
+            pptx_out = out.with_suffix(".pptx")
+            make_pptx(data, pptx_out, style=args.style); print(f"ok {pptx_out} editable-pptx")
+        if not args.no_caption:
+            cap = out.with_suffix(".caption.txt")
+            cap.write_text(caption + "\n", encoding="utf-8")
+            print(f"ok {cap}")
+    except (CardError, OSError, ValueError) as e:
         print(f"错误：{e}", file=sys.stderr)
         return 1
-    print(f"ok {out} {SIZES[args.size][0]}x{SIZES[args.size][1]} style={args.style}")
-    if args.pptx:
-        from make_pptx import make_pptx
-        pptx_out = out.with_suffix(".pptx")
-        make_pptx(data, pptx_out, style=args.style); print(f"ok {pptx_out} editable-pptx")
-    if not args.no_caption:
-        cap = out.with_suffix(".caption.txt")
-        cap.write_text(caption + "\n", encoding="utf-8")
-        print(f"ok {cap}")
     return 0
 
 
